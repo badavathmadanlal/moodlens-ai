@@ -1,25 +1,68 @@
-import io, cv2, numpy as np, pandas as pd, plotly.express as px, requests, streamlit as st
+import io, os, sys, cv2, joblib, numpy as np, pandas as pd, plotly.express as px, streamlit as st
 from PIL import Image
 
-API_URL = "http://127.0.0.1:8000"
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from src.features import extract_face_features
+
 st.set_page_config(page_title="MoodLens AI", page_icon="🎭", layout="wide")
 st.title("🎭 MoodLens AI — Real-Time Facial Expression & Emotion Analyzer")
 st.markdown("Computer vision affective analytics powered by **OpenCV Haar-Cascade Detection**, **HOG + Spatial Facial Descriptors**, **PCA + RBF-SVM**, and **FastAPI**.")
+
+@st.cache_resource
+def load_vision_engine():
+    art = joblib.load("models/moodlens_pipeline.joblib")
+    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    return art["pipeline"], art["labels"], cascade
+
+pipeline, labels, face_cascade = load_vision_engine()
 
 EMOTION_EMOJI = {
     "Happy": "😄", "Surprise": "😲", "Neutral": "😐",
     "Sad": "😢", "Fear": "😨", "Angry": "😠", "Disgust": "🤢"
 }
+VALENCE_WEIGHTS = {
+    "Happy": 1.0, "Surprise": 0.45, "Neutral": 0.05,
+    "Sad": -0.65, "Fear": -0.75, "Angry": -0.85, "Disgust": -0.90
+}
+
+def analyze_image_bytes(raw_bytes: bytes):
+    arr = np.frombuffer(raw_bytes, np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+
+    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(36, 36))
+    detection_mode = "haar_cascade"
+    if len(faces) == 0:
+        pad_y, pad_x = int(h * 0.05), int(w * 0.05)
+        faces = [(pad_x, pad_y, max(w - 2 * pad_x, 1), max(h - 2 * pad_y, 1))]
+        detection_mode = "portrait_crop"
+
+    results = []
+    for idx, (x, y, fw, fh) in enumerate(faces):
+        roi = gray[y:y+fh, x:x+fw]
+        feats = extract_face_features(roi).reshape(1, -1)
+        probs = pipeline.predict_proba(feats)[0]
+        top_idx = int(np.argmax(probs))
+        prob_map = {labels[i]: round(float(probs[i]), 4) for i in range(len(labels))}
+        valence = sum(prob_map[k] * VALENCE_WEIGHTS[k] for k in labels)
+        results.append({
+            "face_id": idx + 1,
+            "bbox": [int(x), int(y), int(fw), int(fh)],
+            "dominant_emotion": labels[top_idx],
+            "confidence_pct": round(float(probs[top_idx]) * 100, 2),
+            "valence_score": round(float(valence), 3),
+            "probabilities": prob_map,
+        })
+    return {"faces_detected": len(results), "detection_mode": detection_mode, "predictions": results}
 
 def make_sample_face(emotion: str) -> bytes:
     canvas = np.full((192, 192, 3), 232, dtype=np.uint8)
     cv2.ellipse(canvas, (96, 96), (62, 76), 0, 0, 360, (195, 195, 195), -1)
     cv2.ellipse(canvas, (96, 96), (62, 76), 0, 0, 360, (70, 70, 70), 2)
-    # Eyes
     eye_r = 9 if emotion == "Surprise" else 6
     cv2.circle(canvas, (72, 80), eye_r, (35, 35, 35), -1)
     cv2.circle(canvas, (120, 80), eye_r, (35, 35, 35), -1)
-    # Eyebrows
     if emotion == "Angry":
         cv2.line(canvas, (56, 62), (84, 70), (25, 25, 25), 4)
         cv2.line(canvas, (136, 62), (108, 70), (25, 25, 25), 4)
@@ -29,7 +72,6 @@ def make_sample_face(emotion: str) -> bytes:
     else:
         cv2.line(canvas, (58, 66), (84, 66), (35, 35, 35), 3)
         cv2.line(canvas, (108, 66), (134, 66), (35, 35, 35), 3)
-    # Mouth
     if emotion == "Happy":
         cv2.ellipse(canvas, (96, 118), (24, 16), 0, 0, 180, (30, 30, 30), 4)
     elif emotion == "Sad":
@@ -43,7 +85,7 @@ def make_sample_face(emotion: str) -> bytes:
     _, buf = cv2.imencode(".png", canvas)
     return buf.tobytes()
 
-mode = st.radio("Select Input Source:", ["📁 Upload Face Image", "📷 Live Webcam Snapshot", "🧪 Built-in Expression Presets"], horizontal=True)
+mode = st.radio("Select Input Source:", ["🧪 Built-in Expression Presets", "📁 Upload Face Image", "📷 Live Webcam Snapshot"], horizontal=True)
 
 img_bytes = None
 if mode == "📁 Upload Face Image":
@@ -59,7 +101,7 @@ else:
     img_bytes = make_sample_face(preset_emo)
 
 if img_bytes:
-    res = requests.post(f"{API_URL}/predict", files={"file": ("input.png", img_bytes, "image/png")}, timeout=10).json()
+    res = analyze_image_bytes(img_bytes)
     pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     annotated = np.array(pil_img)
 
