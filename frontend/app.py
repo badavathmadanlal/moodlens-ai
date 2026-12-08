@@ -6,12 +6,16 @@ from src.features import extract_face_features
 
 st.set_page_config(page_title="MoodLens AI", page_icon="🎭", layout="wide")
 st.title("🎭 MoodLens AI — Real-Time Facial Expression & Emotion Analyzer")
-st.markdown("Computer vision affective analytics powered by **OpenCV Haar-Cascade Detection**, **HOG + Spatial Facial Descriptors**, **PCA + RBF-SVM**, and **FastAPI**.")
+st.markdown("Computer vision affective analytics powered by **OpenCV Facial Localization**, **HOG + Spatial Descriptors**, **PCA + RBF-SVM**, and **FastAPI**.")
 
 @st.cache_resource
 def load_vision_engine():
     art = joblib.load("models/moodlens_pipeline.joblib")
-    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    cascade = None
+    if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+        xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        if os.path.exists(xml_path):
+            cascade = cv2.CascadeClassifier(xml_path)
     return art["pipeline"], art["labels"], cascade
 
 pipeline, labels, face_cascade = load_vision_engine()
@@ -25,18 +29,31 @@ VALENCE_WEIGHTS = {
     "Sad": -0.65, "Fear": -0.75, "Angry": -0.85, "Disgust": -0.90
 }
 
+def detect_faces_safe(bgr: np.ndarray, gray: np.ndarray):
+    h, w = gray.shape
+    if face_cascade is not None and not face_cascade.empty():
+        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(36, 36))
+        if len(faces) > 0:
+            return faces, "haar_cascade"
+
+    # Skin-region localization in YCrCb color space for real portraits
+    ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+    mask = cv2.inRange(ycrcb, np.array([0, 133, 77], dtype=np.uint8), np.array([255, 173, 127], dtype=np.uint8))
+    ys, xs = np.where(mask > 0)
+    if len(xs) > (h * w * 0.04):
+        x1, x2 = max(int(np.percentile(xs, 5)), 0), min(int(np.percentile(xs, 95)), w)
+        y1, y2 = max(int(np.percentile(ys, 5)), 0), min(int(np.percentile(ys, 95)), h)
+        if (x2 - x1) > 36 and (y2 - y1) > 36:
+            return [(x1, y1, x2 - x1, y2 - y1)], "skin_roi_localization"
+
+    pad_y, pad_x = int(h * 0.08), int(w * 0.08)
+    return [(pad_x, pad_y, max(w - 2 * pad_x, 1), max(h - 2 * pad_y, 1))], "portrait_crop"
+
 def analyze_image_bytes(raw_bytes: bytes):
     arr = np.frombuffer(raw_bytes, np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-
-    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(36, 36))
-    detection_mode = "haar_cascade"
-    if len(faces) == 0:
-        pad_y, pad_x = int(h * 0.05), int(w * 0.05)
-        faces = [(pad_x, pad_y, max(w - 2 * pad_x, 1), max(h - 2 * pad_y, 1))]
-        detection_mode = "portrait_crop"
+    faces, detection_mode = detect_faces_safe(bgr, gray)
 
     results = []
     for idx, (x, y, fw, fh) in enumerate(faces):
